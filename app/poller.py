@@ -6,9 +6,10 @@ import time
 from datetime import datetime, timezone
 
 from app.config import INTER_REGISTER_DELAY_SECONDS, BASE_FAILURE_THRESHOLD_FOR_BACKOFF, CIRCUIT_BREAKER_FAILURE_THRESHOLD, COOLDOWN_SECONDS, MAX_BACKOFF_INTERVAL_SECONDS, load_config
+from app.discovery import build_announcer, register_state_topic
 from app.healthcheck import HealthMonitor
 from app.mqtt_client import MqttPublisher
-from app.validation import is_meter_dependent_register, register_slug, validate_value
+from app.validation import is_meter_dependent_register, validate_value
 
 # The runtime depends on the validated catalog/client in the sibling shared folder.
 try:
@@ -27,6 +28,18 @@ def parse_categories(raw):
     if raw.lower() == "all":
         return ["all"]
     return [category.strip() for category in raw.split(",") if category.strip()]
+
+
+def publish_status_quietly(publisher, topic, value, logger):
+    """Publish a status topic without letting an MQTT outage kill the poll loop.
+
+    The failure path runs precisely when the broker may be unreachable, so a
+    raising publish there would escape the except block and end the process.
+    """
+    try:
+        publisher.publish(topic, value, retain=True)
+    except Exception as exc:
+        logger.warning("status_publish_failed topic=%s err=%s", topic, exc)
 
 
 def select_registers(raw_categories):
@@ -77,10 +90,24 @@ def main():
         logger.exception("mqtt_connect_failed err=%s", exc)
         raise
 
+    # Auto-discovery is best effort: never let it stop values from flowing.
+    announcer = build_announcer(publisher, config, base_topic, status_topic)
+    announced_generation = 0
+
     try:
         while True:
             cycle_started = time.monotonic()
             try:
+                # Re-announce after every (re)connect: brokers without retained
+                # message persistence lose the configs when they restart.
+                if announcer is not None and publisher.connect_count != announced_generation:
+                    announced_generation = publisher.connect_count
+                    try:
+                        announcer.reset()
+                        announcer.announce_device()
+                    except Exception as exc:
+                        logger.warning("discovery_device_announce_failed err=%s", exc)
+
                 if client is None:
                     logger.info("opening_modbus_connection host=%s port=%s unit_id=%s", host, port, unit_id)
                     client = SungrowModbusClient(host, port=port, unit_id=unit_id)
@@ -97,7 +124,15 @@ def main():
                     elif not validate_value(register, value):
                         logger.warning("register_invalid name=%s value=%s", register.name, value)
                     else:
-                        topic = f"{base_topic}/{register.category}/{register_slug(register.name)}"
+                        # Announce before the first value so subscribers already
+                        # have the channel definition when the state arrives.
+                        if announcer is not None:
+                            try:
+                                announcer.announce_register(register)
+                            except Exception as exc:
+                                logger.warning("discovery_announce_failed name=%s err=%s", register.name, exc)
+
+                        topic = register_state_topic(base_topic, register)
                         publisher.publish(topic, value, retain=True)
                         logger.info("publish_success topic=%s value=%s", topic, value)
 
@@ -115,8 +150,8 @@ def main():
             except Exception as exc:
                 consecutive_failures += 1
                 logger.warning("cycle_failed consecutive_failures=%s err=%s", consecutive_failures, exc)
-                publisher.publish(f"{base_topic}/status/consecutive_failures", consecutive_failures, retain=True)
-                publisher.publish(status_topic, "offline", retain=True)
+                publish_status_quietly(publisher, f"{base_topic}/status/consecutive_failures", consecutive_failures, logger)
+                publish_status_quietly(publisher, status_topic, "offline", logger)
 
                 if client is not None:
                     try:
@@ -129,7 +164,7 @@ def main():
                     logger.warning("circuit_breaker_triggered cooldown_seconds=%s", COOLDOWN_SECONDS)
                     time.sleep(COOLDOWN_SECONDS)
                     consecutive_failures = 0
-                    publisher.publish(f"{base_topic}/status/consecutive_failures", 0, retain=True)
+                    publish_status_quietly(publisher, f"{base_topic}/status/consecutive_failures", 0, logger)
                     logger.warning("circuit_breaker_reset")
 
             elapsed = time.monotonic() - cycle_started
