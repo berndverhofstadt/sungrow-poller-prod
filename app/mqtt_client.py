@@ -47,19 +47,44 @@ class MqttPublisher:
             self.client.will_set(self.status_topic, payload="offline", qos=1, retain=True)
 
     def _on_connect(self, client, userdata, flags, rc):
+        if rc != 0:
+            # paho calls on_connect for a refused CONNACK too (bad credentials,
+            # client id rejected, ...). That is not a usable connection.
+            logging.getLogger("mqtt").warning("mqtt_connect_refused host=%s port=%s rc=%s", self.host, self.port, rc)
+            return
         self.connect_count += 1
+        logging.getLogger("mqtt").info("mqtt_connected host=%s port=%s", self.host, self.port)
         self._connected.set()
 
     def _on_disconnect(self, client, userdata, rc):
         self._connected.clear()
+        if rc != 0:
+            logging.getLogger("mqtt").warning("mqtt_disconnected rc=%s reconnecting_in_background=true", rc)
 
-    def connect(self):
-        self.client.connect(self.host, self.port, keepalive=30)
+    def start(self):
+        """Start connecting in paho's network thread and return immediately.
+
+        paho keeps retrying in the background, with backoff, until close():
+        an unreachable broker, refused connections and names that do not
+        resolve yet (Docker DNS before the broker container is up) included.
+        """
+        self.client.connect_async(self.host, self.port, keepalive=30)
         self.client.loop_start()
-        if not self._connected.wait(timeout=self._connect_timeout_seconds):
-            raise RuntimeError(f"MQTT connect timeout for host={self.host} port={self.port}")
+
+    def wait_until_connected(self, timeout):
+        return self._connected.wait(timeout=timeout)
+
+    def announce_online(self):
         if self.publish_status:
             self.publish(self.status_topic, "online", retain=True)
+
+    def connect(self):
+        """Connect and fail fast if the broker is not there, for one-shot tools."""
+        self.start()
+        if not self.wait_until_connected(self._connect_timeout_seconds):
+            self.client.loop_stop()
+            raise RuntimeError(f"MQTT connect timeout for host={self.host} port={self.port}")
+        self.announce_online()
 
     def publish(self, topic, payload, retain=True):
         if self.debug_mode:

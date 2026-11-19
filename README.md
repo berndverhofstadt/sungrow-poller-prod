@@ -95,6 +95,9 @@ This is suitable for Docker health status or Unraid monitoring.
 - no busy retry loops
 - 20–50 ms pause between registers inside a cycle
 - failure count with cooldown/backoff
+- a dropped Modbus connection (for example `Broken pipe` after the WiNet-S2 closes the socket) is closed and reopened on the next cycle instead of being reused
+- a cycle that publishes no valid value counts as a failure, so `/health` turns `503` and `status` goes `offline` when data stops flowing
+- the poller waits for the MQTT broker at startup instead of exiting, so it survives starting before the broker container after a host reboot
 - values are published as retained MQTT messages
 - unsupported or no-data registers are skipped rather than blindly published
 - auto-discovery configs are retained, announced once per register, and never block a value publish

@@ -20,6 +20,7 @@ import sys
 
 try:
     from pymodbus.client import ModbusTcpClient
+    from pymodbus.exceptions import ConnectionException
 except ImportError:
     print("Missing dependency. Install with: pip install pymodbus", file=sys.stderr)
     sys.exit(1)
@@ -34,6 +35,17 @@ ADDRESS_OFFSET = -1  # per Sungrow doc: communication address = protocol address
 # error). Detected on the *raw* combined register value, before sign
 # extension or scaling.
 SENTINEL_UNSIGNED_VALUES = {0xFFFF, 0x7FFF, 0xFFFFFFFF, 0x7FFFFFFF}
+
+# Errors that mean the TCP connection itself is gone, as opposed to the
+# inverter answering one register with a Modbus exception. pymodbus 3.x does
+# not notice a socket the WiNet-S2 has closed: connect() keeps returning True
+# because the socket object still exists, and every request then fails with
+# EPIPE until the socket is closed and reopened.
+CONNECTION_ERRORS = (OSError, ConnectionException)
+
+
+class ModbusConnectionLost(ConnectionError):
+    """The Modbus TCP connection broke; reconnect before reading again."""
 
 
 class SungrowModbusClient:
@@ -137,13 +149,19 @@ class SungrowModbusClient:
     def read_many(self, registers):
         """
         Read a list of Registers. Returns a dict of name -> (value, error).
-        Never raises - failures are captured per-register so one bad
-        register doesn't abort the whole batch.
+        Register-level failures (Modbus exception responses, sentinel
+        values) are captured per register so one bad register doesn't abort
+        the whole batch. A broken connection is different: the socket is
+        closed and ModbusConnectionLost is raised, because every remaining
+        read would fail the same way and the caller has to reconnect.
         """
         out = {}
         for reg in registers:
             try:
                 out[reg.name] = (self.read(reg), None)
+            except CONNECTION_ERRORS as e:
+                self.close()
+                raise ModbusConnectionLost(f"Connection lost reading '{reg.name}': {e}") from e
             except Exception as e:
                 out[reg.name] = (None, str(e))
         return out

@@ -24,6 +24,13 @@ except ImportError:
         raise SystemExit("Shared catalog/client files are required in the sibling 'shared' directory.")
 
 
+MQTT_STARTUP_LOG_INTERVAL_SECONDS = 30
+
+
+class NoValidValuesError(RuntimeError):
+    """A poll cycle produced nothing publishable, so it must not count as a success."""
+
+
 def parse_categories(raw):
     if raw.lower() == "all":
         return ["all"]
@@ -56,6 +63,59 @@ def select_registers(raw_categories):
     return selected
 
 
+def poll_and_publish(client, register_list, publisher, announcer, base_topic, logger,
+                     delay_seconds=INTER_REGISTER_DELAY_SECONDS):
+    """Read every register once and publish the values that pass validation.
+
+    Returns how many values were published. Raises NoValidValuesError when
+    there were none: a cycle in which the inverter answered nothing usable is
+    a failed cycle, whatever the reason, so it goes through the failure path
+    (reconnect, backoff, offline status) instead of reporting healthy.
+    """
+    results = client.read_many(register_list)
+    published = 0
+
+    for index, register in enumerate(register_list):
+        value, error = results.get(register.name, (None, "missing"))
+        if error:
+            logger.warning("register_error name=%s error=%s", register.name, error)
+        elif not validate_value(register, value):
+            logger.warning("register_invalid name=%s value=%s", register.name, value)
+        else:
+            # Announce before the first value so subscribers already
+            # have the channel definition when the state arrives.
+            if announcer is not None:
+                try:
+                    announcer.announce_register(register)
+                except Exception as exc:
+                    logger.warning("discovery_announce_failed name=%s err=%s", register.name, exc)
+
+            topic = register_state_topic(base_topic, register)
+            publisher.publish(topic, value, retain=True)
+            published += 1
+            logger.info("publish_success topic=%s value=%s", topic, value)
+
+        if index < len(register_list) - 1:
+            time.sleep(delay_seconds)
+
+    if published == 0:
+        raise NoValidValuesError(f"no valid register values this cycle (registers={len(register_list)})")
+    return published
+
+
+def wait_for_broker(publisher, host, port, logger):
+    """Block until the broker accepts the connection; paho retries in the background."""
+    publisher.start()
+    while not publisher.wait_until_connected(MQTT_STARTUP_LOG_INTERVAL_SECONDS):
+        logger.warning("mqtt_waiting_for_broker host=%s port=%s", host, port)
+    try:
+        publisher.announce_online()
+    except Exception as exc:
+        # The broker dropped again straight away; every successful cycle
+        # publishes "online" anyway, so carry on.
+        logger.warning("status_publish_failed topic=%s err=%s", publisher.status_topic, exc)
+
+
 def main():
     config = load_config()
     logging.basicConfig(level=getattr(logging, config["log_level"], logging.INFO), format="%(asctime)s %(levelname)s %(message)s")
@@ -84,11 +144,10 @@ def main():
     client = None
     consecutive_failures = 0
 
-    try:
-        publisher.connect()
-    except Exception as exc:
-        logger.exception("mqtt_connect_failed err=%s", exc)
-        raise
+    # Never exit because the broker is missing: after a host reboot this
+    # container can start before the broker's, and a restart policy with a
+    # retry limit gives up within seconds.
+    wait_for_broker(publisher, config["mqtt_host"], config["mqtt_port"], logger)
 
     # Auto-discovery is best effort: never let it stop values from flowing.
     announcer = build_announcer(publisher, config, base_topic, status_topic)
@@ -111,33 +170,12 @@ def main():
                 if client is None:
                     logger.info("opening_modbus_connection host=%s port=%s unit_id=%s", host, port, unit_id)
                     client = SungrowModbusClient(host, port=port, unit_id=unit_id)
-                    client.connect()
+                    if not client.connect():
+                        raise ConnectionError(f"Modbus connect failed host={host} port={port}")
 
                 register_list = select_registers(config["register_categories"])
                 logger.info("cycle_start register_count=%s", len(register_list))
-                results = client.read_many(register_list)
-
-                for index, register in enumerate(register_list):
-                    value, error = results.get(register.name, (None, "missing"))
-                    if error:
-                        logger.warning("register_error name=%s error=%s", register.name, error)
-                    elif not validate_value(register, value):
-                        logger.warning("register_invalid name=%s value=%s", register.name, value)
-                    else:
-                        # Announce before the first value so subscribers already
-                        # have the channel definition when the state arrives.
-                        if announcer is not None:
-                            try:
-                                announcer.announce_register(register)
-                            except Exception as exc:
-                                logger.warning("discovery_announce_failed name=%s err=%s", register.name, exc)
-
-                        topic = register_state_topic(base_topic, register)
-                        publisher.publish(topic, value, retain=True)
-                        logger.info("publish_success topic=%s value=%s", topic, value)
-
-                    if index < len(register_list) - 1:
-                        time.sleep(INTER_REGISTER_DELAY_SECONDS)
+                published = poll_and_publish(client, register_list, publisher, announcer, base_topic, logger)
 
                 last_success = datetime.now(timezone.utc).isoformat()
                 health_monitor.record_success()
@@ -145,7 +183,7 @@ def main():
                 publisher.publish(f"{base_topic}/status/consecutive_failures", 0, retain=True)
                 publisher.publish(status_topic, "online", retain=True)
                 consecutive_failures = 0
-                logger.info("cycle_success count=%s last_success=%s", len(register_list), last_success)
+                logger.info("cycle_success published=%s registers=%s last_success=%s", published, len(register_list), last_success)
 
             except Exception as exc:
                 consecutive_failures += 1

@@ -48,6 +48,27 @@ class MqttPublisherTests(unittest.TestCase):
         self.assertTrue(publisher._connected.is_set())
 
     @patch("app.mqtt_client.mqtt.Client")
+    def test_refused_connection_is_not_reported_as_connected(self, mock_client_cls):
+        publisher = MqttPublisher("mqtt.example.com", 1883, "user", "wrong", "sungrow", "sungrow/status")
+
+        with self.assertLogs("mqtt", level="WARNING"):
+            publisher._on_connect(mock_client_cls.return_value, None, None, 5)  # not authorised
+
+        self.assertFalse(publisher._connected.is_set())
+        self.assertEqual(publisher.connect_count, 0)
+
+    def test_start_survives_a_broker_that_does_not_resolve_yet(self):
+        # After an Unraid reboot the poller can start before the "mqtt"
+        # container, when Docker DNS does not know the name yet. A synchronous
+        # connect raised gaierror there and the container gave up for good.
+        publisher = MqttPublisher("mqtt.invalid", 1883, None, None, "sungrow", "sungrow/status")
+        try:
+            publisher.start()
+            self.assertFalse(publisher.wait_until_connected(0.2))
+        finally:
+            publisher.close()
+
+    @patch("app.mqtt_client.mqtt.Client")
     def test_debug_mode_skips_publish_validation(self, mock_client_cls):
         mock_client = mock_client_cls.return_value
         mock_client.publish.return_value = (99, None)
