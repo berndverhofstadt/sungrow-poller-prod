@@ -1,0 +1,37 @@
+name: CI
+
+# Pull requests only: Renovate's base-image and library bumps merge when this is
+# green (renovate.json). Publishing stays in publish-ghcr.yml, on the push to main.
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Build the image (not pushed)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          push: false
+          tags: sungrow-poller:ci
+
+      # The Dockerfile copies tests/ into the image, so the tests run against the
+      # exact base image and library versions that would be deployed, which is
+      # what a Renovate bump changes. One test wants a .env next to app/ (it is
+      # gitignored, so CI has none); .env.example stands in for it.
+      - name: Unit tests inside the image
+        run: >
+          docker run --rm
+          -v "$PWD/.env.example:/app/.env:ro"
+          sungrow-poller:ci
+          python -m unittest discover -s tests -v
